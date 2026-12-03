@@ -159,41 +159,55 @@ def _angular_value_dnu(cls: str, kind: str, coeffs: np.ndarray, nu):
 
 def _radial_value_dmu(cls: str, kind: str, n: int, coeffs: np.ndarray, mu,
                        q: float, want_dmu: bool = True):
-    mu_arr = np.asarray(mu, dtype=float)
+    """Ce_n/Se_n (and mu-derivative) from the Bessel-product series (Eq. 3.11,
+    App. A Eqs. A.5-A.8), vectorized over the Fourier index k (array order,
+    broadcasting against mu via scipy's ufunc jv/jvp) instead of a Python loop:
+    same series, evaluated with batched special-function calls for speed."""
+    mu_arr = np.atleast_1d(np.asarray(mu, dtype=float))
     sqrtq = np.sqrt(q)
     u1 = sqrtq * np.exp(-mu_arr)
     u2 = sqrtq * np.exp(mu_arr)
     du1, du2 = -u1, u2
     K = len(coeffs)
-    val = np.zeros_like(mu_arr, dtype=float)
-    dval = np.zeros_like(mu_arr, dtype=float)
+    k = np.arange(K)
+    s = np.where(k % 2 == 0, 1.0, -1.0)
     even_ce = kind == "ce" and n % 2 == 0
     odd_se = kind == "se" and n % 2 == 1
     shift = 1 if (kind == "ce" or odd_se) else 2  # neighbour-index offset in A.5-A.8
     minus = kind == "se"  # se series carries a difference, ce an even/odd sum
-    for k in range(K):
-        s = (-1.0) ** k
-        c = coeffs[k]
-        if even_ce:
-            Jk1, Jk2 = jv(k, u1), jv(k, u2)
-            val += s * c * Jk1 * Jk2
-            if want_dmu:
-                Jk1p, Jk2p = jvp(k, u1, 1), jvp(k, u2, 1)
-                dval += s * c * (Jk1p * du1 * Jk2 + Jk1 * Jk2p * du2)
-            continue
-        Jk1, Jk1n = jv(k, u1), jv(k + shift, u1)
-        Jk2, Jk2n = jv(k, u2), jv(k + shift, u2)
-        term = (Jk1 * Jk2n - Jk1n * Jk2) if minus else (Jk1 * Jk2n + Jk1n * Jk2)
-        val += s * c * term
+
+    k_col = k[:, None]
+    u1_row, u2_row = u1[None, :], u2[None, :]
+    weight = (s * coeffs)[:, None]
+
+    if even_ce:
+        Jk1, Jk2 = jv(k_col, u1_row), jv(k_col, u2_row)
+        val = (weight * Jk1 * Jk2).sum(axis=0)
         if want_dmu:
-            Jk1p, Jk1np = jvp(k, u1, 1), jvp(k + shift, u1, 1)
-            Jk2p, Jk2np = jvp(k, u2, 1), jvp(k + shift, u2, 1)
-            d1 = Jk1p * du1 * Jk2n + Jk1 * Jk2np * du2
-            d2 = Jk1np * du1 * Jk2 + Jk1n * Jk2p * du2
-            dval += s * c * ((d1 - d2) if minus else (d1 + d2))
+            Jk1p, Jk2p = jvp(k_col, u1_row, 1), jvp(k_col, u2_row, 1)
+            dterms = Jk1p * du1[None, :] * Jk2 + Jk1 * Jk2p * du2[None, :]
+            dval = (weight * dterms).sum(axis=0)
+        else:
+            dval = np.zeros_like(val)
+    else:
+        ks_col = (k + shift)[:, None]
+        Jk1, Jk1n = jv(k_col, u1_row), jv(ks_col, u1_row)
+        Jk2, Jk2n = jv(k_col, u2_row), jv(ks_col, u2_row)
+        term = (Jk1 * Jk2n - Jk1n * Jk2) if minus else (Jk1 * Jk2n + Jk1n * Jk2)
+        val = (weight * term).sum(axis=0)
+        if want_dmu:
+            Jk1p, Jk1np = jvp(k_col, u1_row, 1), jvp(ks_col, u1_row, 1)
+            Jk2p, Jk2np = jvp(k_col, u2_row, 1), jvp(ks_col, u2_row, 1)
+            d1 = Jk1p * du1[None, :] * Jk2n + Jk1 * Jk2np * du2[None, :]
+            d2 = Jk1np * du1[None, :] * Jk2 + Jk1n * Jk2p * du2[None, :]
+            dterms = (d1 - d2) if minus else (d1 + d2)
+            dval = (weight * dterms).sum(axis=0)
+        else:
+            dval = np.zeros_like(val)
+
     if np.ndim(mu) == 0:
-        return float(val), float(dval)
-    return val, dval
+        return float(val[0]), float(dval[0])
+    return val.reshape(np.shape(mu)), dval.reshape(np.shape(mu))
 
 
 def _count_interior_zeros(cls: str, kind: str, n: int, coeffs: np.ndarray,
